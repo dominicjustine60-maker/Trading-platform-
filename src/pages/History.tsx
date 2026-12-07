@@ -25,25 +25,48 @@ export default function History() {
   const set = <K extends keyof Filters>(k: K, v: Filters[K]) =>
     setF((p) => (p[k] === v ? p : { ...p, [k]: v, page: k === "page" ? (v as number) : 1 }));
 
-  useEffect(() => { api<Account[]>("/accounts").then(setAccounts).catch(() => {}); }, []);
+  useEffect(() => {
+    const loadAccounts = () => api<Account[]>("/accounts").then(setAccounts).catch(() => {});
+    loadAccounts();
+    const onVis = () => { if (document.visibilityState === "visible") loadAccounts(); };
+    window.addEventListener("focus", loadAccounts);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", loadAccounts);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
   useEffect(() => { const t = setTimeout(() => set("q", qInput.trim()), 400); return () => clearTimeout(t); }, [qInput]);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    const p = new URLSearchParams({ page: String(f.page), page_size: String(PAGE), sort: f.sort, order: f.order });
-    if (f.account) p.set("account_id", f.account);
-    if (f.q) p.set("symbol", f.q);
-    if (f.side) p.set("side", f.side);
-    if (f.result) p.set("result", f.result);
-    if (f.status) p.set("status", f.status);
-    if (f.from) p.set("date_from", f.from);
-    if (f.to) p.set("date_to", f.to);
-    api<TradePage>(`/trades?${p}`)
-      .then((d) => { if (!cancelled) { setData(d); setError(""); } })
-      .catch((e) => { if (!cancelled) setError(e.message); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+    const load = (initial: boolean) => {
+      if (initial) setLoading(true);
+      const p = new URLSearchParams({ page: String(f.page), page_size: String(PAGE), sort: f.sort, order: f.order });
+      if (f.account) p.set("account_id", f.account);
+      if (f.q) p.set("symbol", f.q);
+      if (f.side) p.set("side", f.side);
+      if (f.result) p.set("result", f.result);
+      if (f.status) p.set("status", f.status);
+      if (f.from) p.set("date_from", f.from);
+      if (f.to) p.set("date_to", f.to);
+      api<TradePage>(`/trades?${p}`)
+        .then((d) => { if (!cancelled) { setData(d); setError(""); } })
+        .catch((e) => { if (!cancelled) setError(e.message); })
+        .finally(() => { if (!cancelled && initial) setLoading(false); });
+    };
+    load(true);
+    const t = setInterval(() => load(false), 15000);
+    const onFocus = () => load(false);
+    const onVis = () => { if (document.visibilityState === "visible") load(false); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [f]);
 
   const pages = data ? Math.max(1, Math.ceil(data.total / PAGE)) : 1;

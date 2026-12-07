@@ -828,79 +828,109 @@ export function persistConnectionEvent(ev: ConnectionEvent): void {
   );
 }
 
-export function persistDealsBatch(deals: StoredDeal[]): void {
+export async function persistDealsBatchNow(deals: StoredDeal[]): Promise<string | null> {
   const sb = client();
-  if (!sb || deals.length === 0) return;
-  const rows = deals.map((d) => ({
-    account_id: d.accountId,
-    deal_ticket: d.ticket,
-    order_ticket: d.order,
-    position_id: d.positionId,
-    kind: d.kind,
-    entry: d.entry,
-    symbol: d.symbol,
-    volume: d.volume,
-    price: d.price,
-    profit: d.profit,
-    commission: d.commission,
-    swap: d.swap,
-    sl: d.sl,
-    tp: d.tp,
-    magic: d.magic,
-    comment: d.comment,
-    time: d.timeIso,
-  }));
-  runWrite(
-    "upsert deals",
-    sb.from("deals").upsert(rows, { onConflict: "account_id,deal_ticket", ignoreDuplicates: true })
-  );
+  if (!sb || deals.length === 0) return null;
+  const chunkSize = 500;
+  for (let i = 0; i < deals.length; i += chunkSize) {
+    const chunk = deals.slice(i, i + chunkSize).map((d) => ({
+      account_id: d.accountId,
+      deal_ticket: d.ticket,
+      order_ticket: d.order,
+      position_id: d.positionId,
+      kind: d.kind,
+      entry: d.entry,
+      symbol: d.symbol,
+      volume: d.volume,
+      price: d.price,
+      profit: d.profit,
+      commission: d.commission,
+      swap: d.swap,
+      sl: d.sl,
+      tp: d.tp,
+      magic: d.magic,
+      comment: d.comment,
+      time: d.timeIso,
+    }));
+    const { error } = await sb
+      .from("deals")
+      .upsert(chunk, { onConflict: "account_id,deal_ticket", ignoreDuplicates: true });
+    if (error) {
+      console.error("[supabase] upsert deals:", error.message);
+      return `deals save failed: ${error.message}`;
+    }
+  }
+  return null;
+}
+
+export function persistDealsBatch(deals: StoredDeal[]): void {
+  if (deals.length === 0) return;
+  trackWrite(persistDealsBatchNow(deals));
+}
+
+export async function persistTradesBatchNow(trades: StoredTrade[]): Promise<string | null> {
+  const sb = client();
+  if (!sb || trades.length === 0) return null;
+  const nowIso = new Date().toISOString();
+  const chunkSize = 500;
+  for (let i = 0; i < trades.length; i += chunkSize) {
+    const chunk = trades.slice(i, i + chunkSize).map((trade) => ({
+      id: trade.id,
+      account_id: trade.accountId,
+      ticket: trade.ticket,
+      symbol: trade.symbol,
+      side: trade.side,
+      volume: trade.volume,
+      open_price: trade.openPrice,
+      close_price: trade.closePrice,
+      sl: trade.sl,
+      tp: trade.tp,
+      open_time: trade.openTime,
+      close_time: trade.closeTime,
+      duration_seconds: trade.durationSeconds,
+      gross_profit: trade.grossProfit,
+      commission: trade.commission,
+      swap: trade.swap,
+      net_profit: trade.netProfit,
+      magic: trade.magic,
+      comment: trade.comment,
+      status: trade.status,
+      updated_at: nowIso,
+    }));
+    const { error } = await sb.from("trades").upsert(chunk, { onConflict: "account_id,ticket" });
+    if (error) {
+      console.error("[supabase] upsert trades:", error.message);
+      return `trades save failed: ${error.message}`;
+    }
+  }
+  return null;
 }
 
 export function persistTrade(trade: StoredTrade): void {
-  const sb = client();
-  if (!sb) return;
-  runWrite(
-    "upsert trade",
-    sb.from("trades").upsert(
-      {
-        id: trade.id,
-        account_id: trade.accountId,
-        ticket: trade.ticket,
-        symbol: trade.symbol,
-        side: trade.side,
-        volume: trade.volume,
-        open_price: trade.openPrice,
-        close_price: trade.closePrice,
-        sl: trade.sl,
-        tp: trade.tp,
-        open_time: trade.openTime,
-        close_time: trade.closeTime,
-        duration_seconds: trade.durationSeconds,
-        gross_profit: trade.grossProfit,
-        commission: trade.commission,
-        swap: trade.swap,
-        net_profit: trade.netProfit,
-        magic: trade.magic,
-        comment: trade.comment,
-        status: trade.status,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "account_id,ticket" }
-    )
-  );
+  trackWrite(persistTradesBatchNow([trade]));
 }
 
-export function syncPositionsDb(accountId: string, positions: StoredPosition[]): void {
+const positionSyncQueues = new Map<string, Promise<string | null>>();
+
+export function syncPositionsNow(accountId: string, positions: StoredPosition[]): Promise<string | null> {
   const sb = client();
-  if (!sb) return;
-  const p = Promise.resolve(sb.from("positions").delete().eq("account_id", accountId))
-    .then(async ({ error }) => {
-      if (error) {
-        console.error("[supabase] clear positions:", error.message);
-        return;
-      }
-      if (positions.length === 0) return;
-      const rows = positions.map((pos) => ({
+  if (!sb) return Promise.resolve(null);
+
+  const run = async (): Promise<string | null> => {
+    const { error: delErr } = await sb.from("positions").delete().eq("account_id", accountId);
+    if (delErr) {
+      console.error("[supabase] clear positions:", delErr.message);
+      return `positions clear failed: ${delErr.message}`;
+    }
+    if (positions.length === 0) return null;
+    const seen = new Set<string>();
+    const nowIso = new Date().toISOString();
+    const rows = [];
+    for (const pos of positions) {
+      const dedupKey = `${pos.ticket}:${pos.kind}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      rows.push({
         id: pos.id,
         account_id: pos.accountId,
         ticket: pos.ticket,
@@ -918,15 +948,33 @@ export function syncPositionsDb(accountId: string, positions: StoredPosition[]):
         magic: pos.magic,
         comment: pos.comment,
         open_time: pos.openTime,
-        updated_at: new Date().toISOString(),
-      }));
-      const { error: insertErr } = await sb.from("positions").insert(rows);
-      if (insertErr) console.error("[supabase] insert positions:", insertErr.message);
-    })
-    .catch((err) => {
-      console.error("[supabase] sync positions:", err instanceof Error ? err.message : String(err));
-    });
-  trackWrite(p);
+        updated_at: nowIso,
+      });
+    }
+    const { error: insertErr } = await sb
+      .from("positions")
+      .upsert(rows, { onConflict: "account_id,ticket,kind" });
+    if (insertErr) {
+      console.error("[supabase] upsert positions:", insertErr.message);
+      return `positions save failed: ${insertErr.message}`;
+    }
+    return null;
+  };
+
+  const prev = positionSyncQueues.get(accountId) ?? Promise.resolve(null);
+  const next = prev.then(run, run);
+  const tracked = trackWrite(next);
+  positionSyncQueues.set(accountId, tracked);
+  tracked.finally(() => {
+    if (positionSyncQueues.get(accountId) === tracked) {
+      positionSyncQueues.delete(accountId);
+    }
+  });
+  return tracked;
+}
+
+export function syncPositionsDb(accountId: string, positions: StoredPosition[]): void {
+  syncPositionsNow(accountId, positions);
 }
 
 export function persistDailyStats(rows: DailyStatRow[]): void {

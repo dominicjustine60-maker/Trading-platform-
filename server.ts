@@ -29,13 +29,14 @@ import {
   persistAccountPatch,
   persistConnectionEvent,
   persistDailyStats,
-  persistDealsBatch,
+  persistDealsBatchNow,
   persistNotification,
   persistResetToken,
   persistRiskSettings,
   persistSnapshot,
   persistSyncLog,
   persistTrade,
+  persistTradesBatchNow,
   persistUser,
   refreshSupabaseState,
   type ResetRecord,
@@ -49,7 +50,7 @@ import {
   type StoredSyncLog,
   type StoredTrade,
   type StoredUser,
-  syncPositionsDb,
+  syncPositionsNow,
 } from "./server_supabase.ts";
 
 interface BrokerRecord {
@@ -299,12 +300,14 @@ function vwap(rows: StoredDeal[]): number | null {
 
 function rebuildTradeForPosition(
   acc: StoredAccount,
-  pid: number
+  pid: number,
+  collectBatch?: StoredTrade[]
 ): { kind: "opened" | "closed"; trade: StoredTrade } | null {
   const rows = dealsStore
     .filter((d) => d.accountId === acc.id && d.positionId === pid && (d.kind === "buy" || d.kind === "sell"))
     .sort((a, b) => a.timeSec - b.timeSec || a.ticket - b.ticket);
-  const ins = rows.filter((d) => d.entry === "in");
+  let ins = rows.filter((d) => d.entry === "in");
+  if (ins.length === 0) ins = rows.filter((d) => d.entry === "inout");
   if (ins.length === 0) return null;
   const outs = rows.filter((d) => d.entry === "out" || d.entry === "inout" || d.entry === "out_by");
   const inVol = round2(ins.reduce((s, d) => s + d.volume, 0));
@@ -363,7 +366,11 @@ function rebuildTradeForPosition(
     existing.comment = ins[0].comment;
     existing.status = closed ? "closed" : "open";
   }
-  persistTrade(existing);
+  if (collectBatch) {
+    collectBatch.push(existing);
+  } else {
+    persistTrade(existing);
+  }
   if (existing.status === "closed" && oldStatus !== "closed") {
     return { kind: "closed", trade: existing };
   }
@@ -457,7 +464,7 @@ async function startServer() {
     }
     next();
   });
-  app.use(express.json());
+  app.use(express.json({ limit: "10mb" }));
 
   app.get("/api/health", async (_req, res) => {
     try {
@@ -1170,19 +1177,18 @@ async function startServer() {
       inserted++;
       if ((kind === "buy" || kind === "sell") && posId) touched.add(posId);
     }
-    persistDealsBatch(insertedDeals);
-
     const syncEvents: { kind: "opened" | "closed"; trade: StoredTrade }[] = [];
+    const touchedTrades: StoredTrade[] = [];
     for (const pid of touched) {
-      const ev = rebuildTradeForPosition(acc, pid);
+      const ev = rebuildTradeForPosition(acc, pid, touchedTrades);
       if (ev) syncEvents.push(ev);
     }
 
+    let nextPositions: StoredPosition[] = [];
     if (Array.isArray(positionsIn)) {
       for (let i = positionsStore.length - 1; i >= 0; i--) {
         if (positionsStore[i].accountId === acc.id) positionsStore.splice(i, 1);
       }
-      const nextPositions: StoredPosition[] = [];
       for (const p of positionsIn) {
         const kind = p.kind === "pending" ? "pending" : "position";
         const side = p.side === "sell" ? "sell" : "buy";
@@ -1208,7 +1214,29 @@ async function startServer() {
         positionsStore.push(posRow);
         nextPositions.push(posRow);
       }
-      syncPositionsDb(acc.id, nextPositions);
+    }
+
+    const [dealsErr, tradesErr, posErr] = await Promise.all([
+      persistDealsBatchNow(insertedDeals),
+      persistTradesBatchNow(touchedTrades),
+      Array.isArray(positionsIn) ? syncPositionsNow(acc.id, nextPositions) : Promise.resolve(null),
+    ]);
+    const dbErr = dealsErr || tradesErr || posErr;
+    if (dbErr) {
+      const errLog: StoredSyncLog = {
+        accountId: acc.id,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        status: "error",
+        dealsReceived: dealsIn.length,
+        dealsInserted: 0,
+        error: dbErr,
+      };
+      syncLogsStore.unshift(errLog);
+      persistSyncLog(errLog);
+      await flushPendingWrites();
+      res.status(500).json({ detail: dbErr });
+      return;
     }
 
     const logEntry: StoredSyncLog = {
