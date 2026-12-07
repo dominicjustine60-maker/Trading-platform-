@@ -21,10 +21,12 @@ import {
   flushPendingWrites,
   getSupabaseStatus,
   isSupabaseEnabled,
+  markAccountStatusIfStale,
   markAllNotificationsReadDb,
   markNotificationReadDb,
   markResetTokenUsed,
   persistAccount,
+  persistAccountPatch,
   persistConnectionEvent,
   persistDailyStats,
   persistDealsBatch,
@@ -161,10 +163,21 @@ function newApiKey(): { key: string; prefix: string; hash: string } {
 
 function effectiveStatus(acc: StoredAccount, nowMs = Date.now()): "connected" | "stale" | "disconnected" {
   if (!acc.isEnabled || !acc.lastHeartbeatAt) return "disconnected";
-  const ageSec = (nowMs - new Date(acc.lastHeartbeatAt).getTime()) / 1000;
+  const hbMs = new Date(acc.lastHeartbeatAt).getTime();
+  const ageSec = (nowMs - hbMs) / 1000;
   if (ageSec > HEARTBEAT_TIMEOUT_SECONDS) return "disconnected";
   if (ageSec > HEARTBEAT_STALE_SECONDS) return "stale";
-  return acc.status === "disconnected" ? "disconnected" : "connected";
+  if (acc.status === "disconnected") {
+    const latest = connectionEvents.find((e) => e.accountId === acc.id);
+    if (
+      latest?.state === "disconnected" &&
+      latest.reason === "The MT5 terminal is not connected to the broker." &&
+      new Date(latest.occurredAt).getTime() >= hbMs - 2000
+    ) {
+      return "disconnected";
+    }
+  }
+  return "connected";
 }
 
 function addNotification(
@@ -192,12 +205,15 @@ function setAccountStatus(
   acc: StoredAccount,
   next: "connected" | "stale" | "disconnected",
   reason: string | null = null,
-  notify = true
+  notify = true,
+  persist = true
 ) {
   if (acc.status === next) return;
   const previousEvent = connectionEvents.find((e) => e.accountId === acc.id);
   acc.status = next;
-  persistAccount(acc);
+  if (persist) {
+    persistAccountPatch(acc.id, { status: next });
+  }
   if (next === "connected" || next === "disconnected") {
     const ev: ConnectionEvent = {
       accountId: acc.id,
@@ -487,13 +503,23 @@ async function startServer() {
         await refreshSupabaseState(runtimeStores, true);
       }
       const now = Date.now();
-      for (const acc of accountsById.values()) {
-        if (!acc.isEnabled || (acc.status !== "connected" && acc.status !== "stale")) continue;
+      const staleCutoffIso = new Date(now - HEARTBEAT_STALE_SECONDS * 1000).toISOString();
+      const timeoutCutoffIso = new Date(now - HEARTBEAT_TIMEOUT_SECONDS * 1000).toISOString();
+      const candidates = [...accountsById.values()].filter(
+        (acc) => acc.isEnabled && (acc.status === "connected" || acc.status === "stale")
+      );
+      for (const acc of candidates) {
         const eff = effectiveStatus(acc, now);
         if (eff === "stale" && acc.status !== "stale") {
-          setAccountStatus(acc, "stale", null, false);
+          const ok = await markAccountStatusIfStale(acc.id, "stale", ["connected"], staleCutoffIso);
+          if (ok) {
+            setAccountStatus(acc, "stale", null, false, false);
+          }
         } else if (eff === "disconnected") {
-          setAccountStatus(acc, "disconnected", "No heartbeat from the MT5 terminal.");
+          const ok = await markAccountStatusIfStale(acc.id, "disconnected", ["connected", "stale"], timeoutCutoffIso);
+          if (ok) {
+            setAccountStatus(acc, "disconnected", "No heartbeat from the MT5 terminal.", true, false);
+          }
         }
       }
       if (now - lastRiskTick >= 60_000) {
@@ -787,7 +813,11 @@ async function startServer() {
       if (duplicate) { res.status(409).json({ detail: "This account number and server are already added" }); return; }
       acc.server = srv;
     }
-    persistAccount(acc);
+    persistAccountPatch(acc.id, {
+      display_name: acc.displayName,
+      broker_id: acc.brokerId,
+      server: acc.server,
+    });
     res.json(accountOut(acc));
   });
 
@@ -795,7 +825,7 @@ async function startServer() {
     const acc = getOwnedAccount(req.user!, String(req.params.id));
     if (!acc) { res.status(404).json({ detail: "Account not found" }); return; }
     acc.isEnabled = true;
-    persistAccount(acc);
+    persistAccountPatch(acc.id, { is_enabled: true });
     res.json(accountOut(acc));
   });
 
@@ -803,8 +833,8 @@ async function startServer() {
     const acc = getOwnedAccount(req.user!, String(req.params.id));
     if (!acc) { res.status(404).json({ detail: "Account not found" }); return; }
     acc.isEnabled = false;
-    setAccountStatus(acc, "disconnected", "Disconnected by user");
-    persistAccount(acc);
+    setAccountStatus(acc, "disconnected", "Disconnected by user", true, false);
+    persistAccountPatch(acc.id, { is_enabled: false, status: "disconnected" });
     res.json(accountOut(acc));
   });
 
@@ -814,7 +844,7 @@ async function startServer() {
     const { key, prefix, hash } = newApiKey();
     acc.apiKeyHash = hash;
     acc.apiKeyPrefix = prefix;
-    persistAccount(acc);
+    persistAccountPatch(acc.id, { api_key_hash: hash, api_key_prefix: prefix });
     res.json({ ...accountOut(acc), api_key: key });
   });
 
@@ -1034,7 +1064,7 @@ async function startServer() {
       acc.leverage = req.body.leverage;
     }
     if (req.body?.terminal_connected !== false) {
-      setAccountStatus(acc, "connected");
+      setAccountStatus(acc, "connected", null, true, false);
       const lastSnap = snapshotsStore
         .filter((s) => s.accountId === acc.id)
         .reduce<number>((m, s) => Math.max(m, new Date(s.takenAtIso).getTime()), 0);
@@ -1049,9 +1079,17 @@ async function startServer() {
         persistSnapshot(snap);
       }
     } else {
-      setAccountStatus(acc, "disconnected", "The MT5 terminal is not connected to the broker.");
+      setAccountStatus(acc, "disconnected", "The MT5 terminal is not connected to the broker.", true, false);
     }
-    persistAccount(acc);
+    persistAccountPatch(acc.id, {
+      status: acc.status,
+      terminal_id: acc.terminalId,
+      last_heartbeat_at: acc.lastHeartbeatAt,
+      balance: acc.balance,
+      equity: acc.equity,
+      currency: acc.currency,
+      leverage: acc.leverage,
+    });
     await flushPendingWrites();
     res.json({ ok: true, server_time: nowIso });
   };
@@ -1083,8 +1121,11 @@ async function startServer() {
       latestConnEvent.reason === "The MT5 terminal is not connected to the broker.";
     if (!brokerDisconnected) {
       acc.lastHeartbeatAt = startedAt;
-      setAccountStatus(acc, "connected", null, false);
-      persistAccount(acc);
+      setAccountStatus(acc, "connected", null, true, false);
+      persistAccountPatch(acc.id, {
+        last_heartbeat_at: startedAt,
+        status: "connected",
+      });
     }
     const dealsIn = Array.isArray(req.body?.deals) ? req.body.deals : [];
     const positionsIn = req.body?.positions;

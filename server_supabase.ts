@@ -778,6 +778,35 @@ export function persistAccount(acc: StoredAccount): void {
   );
 }
 
+export function persistAccountPatch(accountId: string, fields: Record<string, unknown>): void {
+  const sb = client();
+  if (!sb) return;
+  runWrite("patch mt5_accounts", sb.from("mt5_accounts").update(fields).eq("id", accountId));
+}
+
+export async function markAccountStatusIfStale(
+  accountId: string,
+  nextStatus: "stale" | "disconnected",
+  allowedCurrent: ("connected" | "stale")[],
+  cutoffIso: string
+): Promise<boolean> {
+  const sb = client();
+  if (!sb) return true;
+  const { data, error } = await sb
+    .from("mt5_accounts")
+    .update({ status: nextStatus })
+    .eq("id", accountId)
+    .eq("is_enabled", true)
+    .in("status", allowedCurrent)
+    .or(`last_heartbeat_at.is.null,last_heartbeat_at.lt.${cutoffIso}`)
+    .select("id");
+  if (error) {
+    console.error(`[supabase] conditional status ${nextStatus}:`, error.message);
+    return false;
+  }
+  return Array.isArray(data) && data.length > 0;
+}
+
 export function deleteAccountDb(accountId: string): void {
   const sb = client();
   if (!sb) return;
