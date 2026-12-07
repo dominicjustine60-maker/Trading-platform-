@@ -18,6 +18,7 @@ import {
   deleteAccountDb,
   deleteNotificationDb,
   ensureSupabaseHydrated,
+  flushPendingWrites,
   getSupabaseStatus,
   isSupabaseEnabled,
   markAllNotificationsReadDb,
@@ -34,8 +35,10 @@ import {
   persistSyncLog,
   persistTrade,
   persistUser,
+  refreshSupabaseState,
   type ResetRecord,
   type RiskLimits,
+  type RuntimeStores,
   type StoredAccount,
   type StoredDeal,
   type StoredNotification,
@@ -83,6 +86,21 @@ const syncLogsStore: StoredSyncLog[] = [];
 const snapshotsStore: StoredSnapshot[] = [];
 const notificationsStore: StoredNotification[] = [];
 const riskSettingsByUser = new Map<string, RiskLimits>();
+
+const runtimeStores: RuntimeStores = {
+  usersByEmail,
+  usersById,
+  resetTokens,
+  accountsById,
+  connectionEvents,
+  dealsStore,
+  tradesStore,
+  positionsStore,
+  syncLogsStore,
+  snapshotsStore,
+  notificationsStore,
+  riskSettingsByUser,
+};
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const round5 = (n: number) => Math.round(n * 100000) / 100000;
@@ -146,7 +164,7 @@ function effectiveStatus(acc: StoredAccount, nowMs = Date.now()): "connected" | 
   const ageSec = (nowMs - new Date(acc.lastHeartbeatAt).getTime()) / 1000;
   if (ageSec > HEARTBEAT_TIMEOUT_SECONDS) return "disconnected";
   if (ageSec > HEARTBEAT_STALE_SECONDS) return "stale";
-  return acc.status === "connected" ? "connected" : "disconnected";
+  return acc.status === "disconnected" ? "disconnected" : "connected";
 }
 
 function addNotification(
@@ -417,24 +435,17 @@ function getOwnedAccount(user: StoredUser, accountId: string): StoredAccount | n
 
 async function startServer() {
   const app = express();
+  app.use((req, _res, next) => {
+    if (req.url.startsWith("//")) {
+      req.url = req.url.replace(/^\/+/, "/");
+    }
+    next();
+  });
   app.use(express.json());
 
   app.get("/api/health", async (_req, res) => {
     try {
-      await ensureSupabaseHydrated({
-        usersByEmail,
-        usersById,
-        resetTokens,
-        accountsById,
-        connectionEvents,
-        dealsStore,
-        tradesStore,
-        positionsStore,
-        syncLogsStore,
-        snapshotsStore,
-        notificationsStore,
-        riskSettingsByUser,
-      });
+      await ensureSupabaseHydrated(runtimeStores);
     } catch {
       // report status below
     }
@@ -454,20 +465,8 @@ async function startServer() {
       return;
     }
     try {
-      await ensureSupabaseHydrated({
-        usersByEmail,
-        usersById,
-        resetTokens,
-        accountsById,
-        connectionEvents,
-        dealsStore,
-        tradesStore,
-        positionsStore,
-        syncLogsStore,
-        snapshotsStore,
-        notificationsStore,
-        riskSettingsByUser,
-      });
+      await ensureSupabaseHydrated(runtimeStores);
+      await refreshSupabaseState(runtimeStores, false);
       next();
     } catch (err) {
       console.error("[supabase] Hydration error:", err instanceof Error ? err.message : String(err));
@@ -479,26 +478,38 @@ async function startServer() {
   });
 
   let lastRiskTick = 0;
-  setInterval(() => {
-    const now = Date.now();
-    for (const acc of accountsById.values()) {
-      if (!acc.isEnabled || (acc.status !== "connected" && acc.status !== "stale")) continue;
-      const eff = effectiveStatus(acc, now);
-      if (eff === "stale" && acc.status !== "stale") {
-        setAccountStatus(acc, "stale", null, false);
-      } else if (eff === "disconnected") {
-        setAccountStatus(acc, "disconnected", "No heartbeat from the MT5 terminal.");
+  let monitorBusy = false;
+  setInterval(async () => {
+    if (monitorBusy) return;
+    monitorBusy = true;
+    try {
+      if (isSupabaseEnabled()) {
+        await refreshSupabaseState(runtimeStores, true);
       }
-    }
-    if (now - lastRiskTick >= 60_000) {
-      lastRiskTick = now;
-      const activeUsers = new Set([...accountsById.values()].filter((a) => a.isEnabled).map((a) => a.userId));
-      for (const uid of activeUsers) {
-        const u = usersById.get(uid);
-        if (!u) continue;
-        raiseAlerts(u);
-        raiseDailyReport(u);
+      const now = Date.now();
+      for (const acc of accountsById.values()) {
+        if (!acc.isEnabled || (acc.status !== "connected" && acc.status !== "stale")) continue;
+        const eff = effectiveStatus(acc, now);
+        if (eff === "stale" && acc.status !== "stale") {
+          setAccountStatus(acc, "stale", null, false);
+        } else if (eff === "disconnected") {
+          setAccountStatus(acc, "disconnected", "No heartbeat from the MT5 terminal.");
+        }
       }
+      if (now - lastRiskTick >= 60_000) {
+        lastRiskTick = now;
+        const activeUsers = new Set([...accountsById.values()].filter((a) => a.isEnabled).map((a) => a.userId));
+        for (const uid of activeUsers) {
+          const u = usersById.get(uid);
+          if (!u) continue;
+          raiseAlerts(u);
+          raiseDailyReport(u);
+        }
+      }
+    } catch (err) {
+      console.warn("[monitor] Tick warning:", err instanceof Error ? err.message : String(err));
+    } finally {
+      monitorBusy = false;
     }
   }, 15000);
 
@@ -985,17 +996,21 @@ async function startServer() {
   });
 
   // Bridge auth helper
-  function getBridgeAccount(req: Request, res: Response): StoredAccount | null {
+  async function getBridgeAccount(req: Request, res: Response): Promise<StoredAccount | null> {
     const apiKey = req.header("x-api-key");
     if (!apiKey) { res.status(401).json({ detail: "Missing API key" }); return null; }
     const hash = sha256Hex(apiKey);
-    const acc = [...accountsById.values()].find((a) => a.apiKeyHash === hash);
+    let acc = [...accountsById.values()].find((a) => a.apiKeyHash === hash);
+    if (!acc && isSupabaseEnabled()) {
+      await refreshSupabaseState(runtimeStores, true);
+      acc = [...accountsById.values()].find((a) => a.apiKeyHash === hash);
+    }
     if (!acc) { res.status(401).json({ detail: "Invalid API key" }); return null; }
     return acc;
   }
 
-  const handleHeartbeat = (req: Request, res: Response) => {
-    const acc = getBridgeAccount(req, res);
+  const handleHeartbeat = async (req: Request, res: Response) => {
+    const acc = await getBridgeAccount(req, res);
     if (!acc) return;
     if (Number(req.body?.login) !== acc.login) {
       res.status(403).json({ detail: "This key belongs to a different MT5 account number" });
@@ -1037,11 +1052,12 @@ async function startServer() {
       setAccountStatus(acc, "disconnected", "The MT5 terminal is not connected to the broker.");
     }
     persistAccount(acc);
+    await flushPendingWrites();
     res.json({ ok: true, server_time: nowIso });
   };
 
-  const handleSyncState = (req: Request, res: Response) => {
-    const acc = getBridgeAccount(req, res);
+  const handleSyncState = async (req: Request, res: Response) => {
+    const acc = await getBridgeAccount(req, res);
     if (!acc) return;
     if (!acc.isEnabled) {
       res.status(403).json({ detail: "This account is disconnected in the journal" });
@@ -1052,16 +1068,26 @@ async function startServer() {
     res.json({ last_deal_time: last, deal_count: mine.length });
   };
 
-  const handleSync = (req: Request, res: Response) => {
-    const acc = getBridgeAccount(req, res);
+  const handleSync = async (req: Request, res: Response) => {
+    const acc = await getBridgeAccount(req, res);
     if (!acc) return;
     if (!acc.isEnabled) {
       res.status(403).json({ detail: "This account is disconnected in the journal" });
       return;
     }
+    const startedAt = new Date().toISOString();
+    const latestConnEvent = connectionEvents.find((e) => e.accountId === acc.id);
+    const brokerDisconnected =
+      acc.status === "disconnected" &&
+      latestConnEvent?.state === "disconnected" &&
+      latestConnEvent.reason === "The MT5 terminal is not connected to the broker.";
+    if (!brokerDisconnected) {
+      acc.lastHeartbeatAt = startedAt;
+      setAccountStatus(acc, "connected", null, false);
+      persistAccount(acc);
+    }
     const dealsIn = Array.isArray(req.body?.deals) ? req.body.deals : [];
     const positionsIn = req.body?.positions;
-    const startedAt = new Date().toISOString();
 
     const existingTickets = new Set(dealsStore.filter((d) => d.accountId === acc.id).map((d) => d.ticket));
     const insertedDeals: StoredDeal[] = [];
@@ -1194,6 +1220,7 @@ async function startServer() {
       }
     }
 
+    await flushPendingWrites();
     res.json({
       ok: true,
       deals_received: dealsIn.length,

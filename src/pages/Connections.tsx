@@ -7,8 +7,19 @@ import { type Account, type AccountCreated, type Broker, StatusBadge, fmt, timeA
 const field = "w-full rounded-lg border border-line bg-ink px-3 py-2.5 text-sm text-white placeholder:text-muted";
 const btn = "inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-xs font-semibold text-slate-200 hover:border-accent/60 disabled:opacity-50";
 
+type SyncLog = {
+  account_id: string;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  deals_received: number;
+  deals_inserted: number;
+  error: string | null;
+};
+
 export default function Connections() {
   const [accounts, setAccounts] = useState<Account[] | null>(null);
+  const [syncLogs, setSyncLogs] = useState<SyncLog[]>([]);
   const [brokers, setBrokers] = useState<Broker[]>([]);
   const [error, setError] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -21,7 +32,15 @@ export default function Connections() {
   const [confirmAction, setConfirmAction] = useState<{ id: string; kind: "rotate" | "remove" } | null>(null);
 
   const load = useCallback(async () => {
-    try { setAccounts(await api<Account[]>("/accounts")); setError(""); }
+    try {
+      const [accs, logs] = await Promise.all([
+        api<Account[]>("/accounts"),
+        api<SyncLog[]>("/sync-logs").catch(() => [] as SyncLog[]),
+      ]);
+      setAccounts(accs);
+      setSyncLogs(logs);
+      setError("");
+    }
     catch (e) { setError((e as ApiError).message); }
   }, []);
 
@@ -29,7 +48,14 @@ export default function Connections() {
     load();
     api<Broker[]>("/brokers").then(setBrokers).catch(() => {});
     const t = setInterval(load, 15000);
-    return () => clearInterval(t);
+    const onVis = () => { if (document.visibilityState === "visible") load(); };
+    window.addEventListener("focus", load);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("focus", load);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [load]);
 
   const add = async (e: FormEvent<HTMLFormElement>) => {
@@ -101,7 +127,9 @@ export default function Connections() {
       {accounts?.length === 0 && <Card><p className="text-sm text-muted">No accounts yet. Press <b>Add account</b> to connect your first MT5 account.</p></Card>}
 
       <div className="grid gap-4 xl:grid-cols-2">
-        {accounts?.map((a) => (
+        {accounts?.map((a) => {
+          const lastSync = syncLogs.find((l) => l.account_id === a.id);
+          return (
           <Card key={a.id}>
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -116,6 +144,12 @@ export default function Connections() {
               <div><dt className="text-xs text-muted">Leverage</dt><dd className="font-semibold text-white">{a.leverage ? `1:${a.leverage}` : "-"}</dd></div>
               <div><dt className="text-xs text-muted">Last heartbeat</dt><dd className="font-semibold text-white">{timeAgo(a.last_heartbeat_at)}</dd></div>
             </dl>
+            {lastSync && (
+              <p className="mt-2 text-xs text-muted">
+                Last sync: {timeAgo(lastSync.finished_at ?? lastSync.started_at)} ({lastSync.deals_received} deals checked, {lastSync.deals_inserted} new)
+                {lastSync.error ? <span className="text-loss"> — {lastSync.error}</span> : null}
+              </p>
+            )}
             {a.status !== "connected" && a.is_enabled && <p className="mt-3 text-xs text-muted">Waiting for the MT5 terminal. Check that the EA is running and WebRequest is allowed.</p>}
             {!a.is_enabled && <p className="mt-3 text-xs text-muted">Disconnected by you. The bridge is refused until you connect again.</p>}
 
@@ -186,7 +220,8 @@ export default function Connections() {
               <button className={`${btn} !text-loss`} disabled={busy.startsWith(a.id)} onClick={() => { setConfirmAction({ id: a.id, kind: "remove" }); setRenamingId(null); }}><Trash2 size={14} /> Remove</button>
             </div>
           </Card>
-        ))}
+          );
+        })}
       </div>
     </>
   );

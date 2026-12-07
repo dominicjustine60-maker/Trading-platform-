@@ -182,6 +182,9 @@ export interface RuntimeStores {
 let cachedClient: SupabaseClient | null = null;
 let hydrated = false;
 let hydrating: Promise<void> | null = null;
+let lastSyncedAt = 0;
+const REFRESH_TTL_MS = 3000;
+const pendingWrites = new Set<Promise<void>>();
 let lastSupabaseErrorCode: "invalid_url" | "auth_error" | "schema_missing" | "network_error" | null = null;
 let lastSupabaseErrorDetail: string | null = null;
 
@@ -363,35 +366,38 @@ async function selectAll<T>(
   return out;
 }
 
+function trackWrite<T>(p: Promise<T>): Promise<T> {
+  const tracked = p.then(
+    () => undefined,
+    () => undefined
+  );
+  pendingWrites.add(tracked);
+  tracked.finally(() => {
+    pendingWrites.delete(tracked);
+  });
+  return p;
+}
+
+export async function flushPendingWrites(): Promise<void> {
+  while (pendingWrites.size > 0) {
+    await Promise.allSettled([...pendingWrites]);
+  }
+}
+
 function runWrite(label: string, op: PromiseLike<{ error: { message: string } | null }>): void {
-  Promise.resolve(op)
+  const p = Promise.resolve(op)
     .then(({ error }) => {
       if (error) console.error(`[supabase] ${label}:`, error.message);
     })
     .catch((err) => {
       console.error(`[supabase] ${label}:`, err instanceof Error ? err.message : String(err));
     });
+  trackWrite(p);
 }
 
-export async function ensureSupabaseHydrated(stores: RuntimeStores): Promise<void> {
-  if (hydrated) return;
-  if (!isSupabaseEnabled()) {
-    hydrated = true;
-    lastSupabaseErrorCode = null;
-    lastSupabaseErrorDetail = null;
-    return;
-  }
-  if (hydrating) return hydrating;
-
-  hydrating = (async () => {
-    try {
-      const sb = client();
-      if (!sb) {
-        hydrated = true;
-        return;
-      }
-      lastSupabaseErrorCode = null;
-      lastSupabaseErrorDetail = null;
+async function loadFromSupabaseIntoStores(sb: SupabaseClient, stores: RuntimeStores): Promise<void> {
+  lastSupabaseErrorCode = null;
+  lastSupabaseErrorDetail = null;
       const [
         users,
         resets,
@@ -624,19 +630,68 @@ export async function ensureSupabaseHydrated(stores: RuntimeStores): Promise<voi
               : null,
         });
       }
+}
 
+export async function ensureSupabaseHydrated(stores: RuntimeStores): Promise<void> {
+  if (hydrated) return;
+  if (!isSupabaseEnabled()) {
+    hydrated = true;
+    lastSupabaseErrorCode = null;
+    lastSupabaseErrorDetail = null;
+    return;
+  }
+  if (hydrating) return hydrating;
+
+  hydrating = (async () => {
+    try {
+      const sb = client();
+      if (!sb) {
+        hydrated = true;
+        return;
+      }
+      await loadFromSupabaseIntoStores(sb, stores);
       hydrated = true;
+      lastSyncedAt = Date.now();
       console.log(
         `[supabase] Hydrated ${stores.usersById.size} users, ${stores.accountsById.size} accounts, ${stores.tradesStore.length} trades.`
       );
     } catch (err) {
-      hydrating = null;
       const rawMsg = err instanceof Error ? err.message : String(err);
       const classified = classifySupabaseError(rawMsg);
       lastSupabaseErrorCode = classified.code;
       lastSupabaseErrorDetail = classified.detail;
       console.error("[supabase] Hydration error:", rawMsg);
       throw err;
+    } finally {
+      hydrating = null;
+    }
+  })();
+
+  return hydrating;
+}
+
+export async function refreshSupabaseState(stores: RuntimeStores, force = false): Promise<void> {
+  if (!isSupabaseEnabled()) return;
+  if (!hydrated) {
+    await ensureSupabaseHydrated(stores);
+    return;
+  }
+  if (!force && Date.now() - lastSyncedAt < REFRESH_TTL_MS) return;
+  if (hydrating) return hydrating;
+
+  hydrating = (async () => {
+    try {
+      await flushPendingWrites();
+      const sb = client();
+      if (!sb) return;
+      await loadFromSupabaseIntoStores(sb, stores);
+      lastSyncedAt = Date.now();
+    } catch (err) {
+      lastSyncedAt = Date.now();
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      console.warn("[supabase] Refresh warning:", rawMsg);
+    } finally {
+      hydrating = null;
     }
   })();
 
@@ -809,37 +864,40 @@ export function persistTrade(trade: StoredTrade): void {
 export function syncPositionsDb(accountId: string, positions: StoredPosition[]): void {
   const sb = client();
   if (!sb) return;
-  sb.from("positions")
-    .delete()
-    .eq("account_id", accountId)
-    .then(({ error }) => {
+  const p = Promise.resolve(sb.from("positions").delete().eq("account_id", accountId))
+    .then(async ({ error }) => {
       if (error) {
         console.error("[supabase] clear positions:", error.message);
         return;
       }
       if (positions.length === 0) return;
-      const rows = positions.map((p) => ({
-        id: p.id,
-        account_id: p.accountId,
-        ticket: p.ticket,
-        kind: p.kind,
-        order_type: p.orderType,
-        symbol: p.symbol,
-        side: p.side,
-        volume: p.volume,
-        open_price: p.openPrice,
-        current_price: p.currentPrice,
-        sl: p.sl,
-        tp: p.tp,
-        profit: p.profit,
-        swap: p.swap,
-        magic: p.magic,
-        comment: p.comment,
-        open_time: p.openTime,
+      const rows = positions.map((pos) => ({
+        id: pos.id,
+        account_id: pos.accountId,
+        ticket: pos.ticket,
+        kind: pos.kind,
+        order_type: pos.orderType,
+        symbol: pos.symbol,
+        side: pos.side,
+        volume: pos.volume,
+        open_price: pos.openPrice,
+        current_price: pos.currentPrice,
+        sl: pos.sl,
+        tp: pos.tp,
+        profit: pos.profit,
+        swap: pos.swap,
+        magic: pos.magic,
+        comment: pos.comment,
+        open_time: pos.openTime,
         updated_at: new Date().toISOString(),
       }));
-      runWrite("insert positions", sb.from("positions").insert(rows));
+      const { error: insertErr } = await sb.from("positions").insert(rows);
+      if (insertErr) console.error("[supabase] insert positions:", insertErr.message);
+    })
+    .catch((err) => {
+      console.error("[supabase] sync positions:", err instanceof Error ? err.message : String(err));
     });
+  trackWrite(p);
 }
 
 export function persistDailyStats(rows: DailyStatRow[]): void {

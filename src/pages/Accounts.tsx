@@ -26,7 +26,14 @@ export default function Accounts() {
     };
     load();
     const t = setInterval(load, 15000);
-    return () => clearInterval(t);
+    const onVis = () => { if (document.visibilityState === "visible") load(); };
+    window.addEventListener("focus", load);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("focus", load);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   useEffect(() => {

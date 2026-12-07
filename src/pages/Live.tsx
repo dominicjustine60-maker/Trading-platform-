@@ -48,16 +48,30 @@ export default function Live() {
   const [error, setError] = useState("");
   const [updated, setUpdated] = useState<Date | null>(null);
 
-  useEffect(() => { api<Account[]>("/accounts").then(setAccounts).catch(() => {}); }, []);
-
   const load = useCallback(async () => {
     try {
-      setData(await api<PositionsOut>(`/positions${acc ? `?account_id=${acc}` : ""}`));
+      const [pos, accs] = await Promise.all([
+        api<PositionsOut>(`/positions${acc ? `?account_id=${acc}` : ""}`),
+        api<Account[]>("/accounts"),
+      ]);
+      setData(pos);
+      setAccounts(accs);
       setError(""); setUpdated(new Date());
     } catch (e) { setError((e as ApiError).message); }
   }, [acc]);
 
-  useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t); }, [load]);
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 10000);
+    const onVis = () => { if (document.visibilityState === "visible") load(); };
+    window.addEventListener("focus", load);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("focus", load);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [load]);
 
   const open = data?.items.filter((i) => i.kind === "position") ?? [];
   const pend = data?.items.filter((i) => i.kind === "pending") ?? [];

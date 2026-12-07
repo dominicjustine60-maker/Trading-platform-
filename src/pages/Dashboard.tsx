@@ -19,12 +19,25 @@ export default function Dashboard() {
   useEffect(() => {
     if (f.invalid) return;
     let cancelled = false;
-    setLoading(true);
-    api<Overview>(`/analytics/overview?${f.qs}`)
-      .then((d) => { if (!cancelled) { setData(d); setError(""); } })
-      .catch((e: ApiError) => { if (!cancelled) setError(e.message); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+    const load = (initial: boolean) => {
+      if (initial) setLoading(true);
+      api<Overview>(`/analytics/overview?${f.qs}`)
+        .then((d) => { if (!cancelled) { setData(d); setError(""); } })
+        .catch((e: ApiError) => { if (!cancelled) setError(e.message); })
+        .finally(() => { if (!cancelled && initial) setLoading(false); });
+    };
+    load(true);
+    const t = setInterval(() => load(false), 15000);
+    const onFocus = () => load(false);
+    const onVis = () => { if (document.visibilityState === "visible") load(false); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [f.qs, f.invalid]);
 
   const s = data?.summary;

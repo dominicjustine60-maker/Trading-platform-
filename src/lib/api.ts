@@ -27,7 +27,7 @@ export async function api<T>(path: string, { method = "GET", body, auth = true }
   if (auth && token) headers.Authorization = `Bearer ${token}`;
   let res: Response;
   try {
-    res = await fetch(`${BASE}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    res = await fetch(`${BASE}${path}`, { method, headers, cache: "no-store", body: body === undefined ? undefined : JSON.stringify(body) });
   } catch {
     throw new ApiError(0, "Cannot reach the server. Check that the backend is running.");
   }
