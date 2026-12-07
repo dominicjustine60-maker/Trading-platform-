@@ -1,0 +1,16 @@
+{
+  "api_url": "https://api.example.com",
+  "interval_seconds": 30,
+  "accounts": [
+    {
+      "name": "exness-gold",
+      "terminal_path": "C:\\MT5\\Exness\\terminal64.exe",
+      "api_key": "dstj_paste_key_for_this_account"
+    },
+    {
+      "name": "hfm-swing",
+      "terminal_path": "C:\\MT5\\HFM\\terminal64.exe",
+      "api_key": "dstj_paste_key_for_this_account"
+    }
+  ]
+}
