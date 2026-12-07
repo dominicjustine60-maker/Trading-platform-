@@ -4,7 +4,6 @@ import http from "http";
 import path from "path";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
-import { createServer as createViteServer } from "vite";
 import {
   buildPdf,
   buildXlsx,
@@ -12,7 +11,7 @@ import {
   toCsv,
   TRADE_COLUMNS,
   tradesCsv,
-} from "./server_reports";
+} from "./server_reports.ts";
 import {
   type ConnectionEvent,
   type DailyStatRow,
@@ -46,7 +45,7 @@ import {
   type StoredTrade,
   type StoredUser,
   syncPositionsDb,
-} from "./server_supabase";
+} from "./server_supabase.ts";
 
 interface BrokerRecord {
   id: number;
@@ -2458,6 +2457,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -2476,8 +2476,9 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(3000, "0.0.0.0", () => {
-    console.log("Server running on http://0.0.0.0:3000");
+  const PORT = Number(process.env.PORT) || 3000;
+  httpServer.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
   });
 }
 
